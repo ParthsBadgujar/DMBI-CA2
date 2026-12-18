@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+import re
+from typing import Optional
+
+CATEGORY_RISK = {
+    "grocery": {"label": "Grocery / Everyday Retail", "points": 0, "note": None},
+    "dining": {"label": "Dining & Restaurants", "points": 2, "note": None},
+    "travel": {
+        "label": "Travel & Airlines",
+        "points": 10,
+        "note": "Travel purchases carry moderate chargeback risk (+10)",
+    },
+    "electronics": {
+        "label": "Electronics",
+        "points": 14,
+        "note": "High-resale electronics category (+14)",
+    },
+    "digital": {
+        "label": "Online / Digital Goods",
+        "points": 16,
+        "note": "Digital goods are frequently targeted (+16)",
+    },
+    "transfer": {
+        "label": "Crypto / Money Transfer",
+        "points": 26,
+        "note": "High-risk cash-equivalent / transfer merchant (+26)",
+    },
+}
+
+
+def check_luhn(raw_input: str) -> Optional[bool]:
+    """Validate a full card number with the Luhn checksum algorithm."""
+    digits = re.sub(r"\D", "", str(raw_input or ""))
+    if len(digits) <= 4:
+        return None
+    if len(digits) < 13 or len(digits) > 19:
+        return False
+
+    total = 0
+    should_double = False
+    for ch in reversed(digits):
+        d = int(ch)
+        if should_double:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+        should_double = not should_double
+
+    return total % 10 == 0
+
+
+def evaluate_transaction(tx: dict) -> dict:
+    """Compute a 0-100 fraud risk score, verdict, and triggered signals for an INR transaction."""
+    signals = []
+    score = 4  # Low baseline score
+
+    amount = max(0.0, float(tx.get("amount", 0) or 0))
+    channel = "online" if tx.get("channel") == "online" else "in_person"
+    location = "foreign" if tx.get("location") == "foreign" else "home"
+    time_of_day = "night" if tx.get("timeOfDay") == "night" else "day"
+    velocity = tx.get("velocity") if tx.get("velocity") in {"normal", "elevated", "spike"} else "normal"
+    category = tx.get("category") if tx.get("category") in CATEGORY_RISK else "grocery"
+
+    # 1. Card number Luhn check
+    luhn_result = check_luhn(tx.get("cardNumber", ""))
+    if luhn_result is False:
+        score += 35
+        signals.append({"level": "high", "text": "Card number fails Luhn checksum validation (+35)"})
+
+    # 2. Transaction amount in INR (sensitive above ₹50,000)
+    if amount >= 100000:
+        score += 42
+        signals.append({"level": "high", "text": f"Extreme transaction amount (₹{amount:,.0f}, >= ₹1,00,000) (+42)"})
+    elif amount > 50000:
+        score += 34
+        signals.append({"level": "high", "text": f"High-value transaction exceeding ₹50,000 (₹{amount:,.0f}) (+34)"})
+    elif amount >= 20000:
+        score += 16
+        signals.append({"level": "medium", "text": f"Elevated transaction amount (₹{amount:,.0f}) (+16)"})
+    elif amount >= 8000:
+        score += 7
+        signals.append({"level": "low", "text": f"Above-average purchase size (₹{amount:,.0f}) (+7)"})
+
+    # 3. Merchant category risk
+    cat_info = CATEGORY_RISK[category]
+    if cat_info["points"] > 0:
+        score += cat_info["points"]
+        if cat_info["note"]:
+            signals.append({
+                "level": "high" if cat_info["points"] >= 20 else "medium",
+                "text": cat_info["note"],
+            })
+
+    # 4. Channel (card-not-present vs chip/tap)
+    if channel == "online":
+        score += 12
+        signals.append({"level": "low", "text": "Card-not-present (online) transaction (+12)"})
+
+    # 5. Geographic mismatch
+    if location == "foreign":
+        score += 22
+        signals.append({"level": "high", "text": "Merchant country differs from cardholder home country (+22)"})
+
+    # 6. Time of day
+    if time_of_day == "night":
+        score += 10
+        signals.append({"level": "medium", "text": "Late-night activity between 10 PM and 6 AM (+10)"})
+
+    # 7. Transaction velocity (last hour)
+    if velocity == "spike":
+        score += 28
+        signals.append({"level": "high", "text": "Rapid velocity spike: 4+ transactions in the last hour (+28)"})
+    elif velocity == "elevated":
+        score += 12
+        signals.append({"level": "medium", "text": "Elevated frequency: 2-3 transactions in the last hour (+12)"})
+
+    # 8. Compound pattern bonus (foreign + online + high amount)
+    if channel == "online" and location == "foreign" and amount >= 25000:
+        score += 12
+        signals.append({"level": "high", "text": "Combined pattern: high-value foreign online purchase (+12)"})
+
+    score = min(100, max(0, round(score)))
+
+    if score >= 65:
+        status = "fraud"
+        label = "Likely Fraud (High Risk)"
+        recommendation = "Block transaction and send cardholder verification alert."
+    elif score >= 35:
+        status = "review"
+        label = "Suspicious (Needs Review)"
+        recommendation = "Trigger step-up verification (OTP / 3D Secure) before approval."
+    else:
+        status = "legitimate"
+        label = "Legitimate (Low Risk)"
+        recommendation = "Approve transaction normally."
+
+    if not signals:
+        signals.append({"level": "ok", "text": "No unusual risk indicators detected."})
+
+    return {
+        "score": score,
+        "status": status,
+        "label": label,
+        "recommendation": recommendation,
+        "signals": signals,
+        "luhnValid": luhn_result,
+    }
+
+
+def compute_confusion_metrics(labeled_transactions: list[dict], threshold: int = 65) -> dict:
+    """Evaluate labeled transactions and compute confusion matrix + DMBI metrics."""
+    tp = fp = fn = tn = 0
+
+    for item in labeled_transactions:
+        result = evaluate_transaction(item["tx"])
+        actual_fraud = bool(item["actual_fraud"])
+        pred_fraud = result["score"] >= threshold
+
+        if actual_fraud and pred_fraud:
+            tp += 1
+        elif not actual_fraud and pred_fraud:
+            fp += 1
+        elif actual_fraud and not pred_fraud:
+            fn += 1
+        else:
+            tn += 1
+
+    total = tp + fp + fn + tn or 1
+    accuracy = (tp + tn) / total
+    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+
+    return {
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "tn": tn,
+        "accuracy": round(accuracy, 4),
+        "precision": round(precision, 4),
+        "recall": round(recall, 4),
+        "f1": round(f1, 4),
+    }
